@@ -29,6 +29,7 @@ type fakeStream struct {
 	Tags                             map[string]string
 	Series                           []*fakeSeries
 	Metrics                          map[string]map[string]interface{} // metric id → the row's params
+	Gates                            map[string]bool                   // metric id → the row's gate, where one was set
 	Charts                           []map[string]interface{}
 	Sections                         []map[string]interface{}
 	Panels                           []map[string]interface{}
@@ -67,13 +68,15 @@ type FakeAPI struct {
 	keys             map[string]*fakeKey
 	metrics          map[string]*fakeMetric
 	actions          map[string]*fakeAction
+	schemas          map[string]map[string]*fakeSchema // kind (the path segment) → id → schema
 	nextID           int
 	rateLimit        int
 	requiredAdminKey string
 }
 
 func NewFakeAPI() *FakeAPI {
-	f := &FakeAPI{streams: map[string]*fakeStream{}, keys: map[string]*fakeKey{}, metrics: map[string]*fakeMetric{}, actions: map[string]*fakeAction{}}
+	f := &FakeAPI{streams: map[string]*fakeStream{}, keys: map[string]*fakeKey{}, metrics: map[string]*fakeMetric{}, actions: map[string]*fakeAction{},
+		schemas: map[string]map[string]*fakeSchema{"parameter-sets": {}, "result-schemas": {}}}
 	f.Server = httptest.NewServer(http.HandlerFunc(f.route))
 	return f
 }
@@ -202,7 +205,7 @@ func (f *FakeAPI) route(w http.ResponseWriter, r *http.Request) {
 	case len(segments) == 3 && segments[0] == "streams" && segments[2] == "sections":
 		f.declaredList(w, r, segments[1], "sections", func(s *fakeStream) *[]map[string]interface{} { return &s.Sections }, nil)
 	case len(segments) == 3 && segments[0] == "streams" && segments[2] == "query-panels":
-		f.declaredList(w, r, segments[1], "panels", func(s *fakeStream) *[]map[string]interface{} { return &s.Panels }, checkPanel)
+		f.declaredList(w, r, segments[1], "panels", func(s *fakeStream) *[]map[string]interface{} { return &s.Panels }, f.checkPanel)
 	case r.Method == http.MethodGet && path == "actions/runners":
 		f.listRunners(w)
 	case len(segments) == 3 && segments[0] == "keys" && segments[2] == "hook":
@@ -215,6 +218,8 @@ func (f *FakeAPI) route(w http.ResponseWriter, r *http.Request) {
 		f.writeAction(w, r, segments[1], false)
 	case r.Method == http.MethodDelete && len(segments) == 2 && segments[0] == "actions" && segments[1] != "runners":
 		f.deleteAction(w, segments[1])
+	case len(segments) >= 1 && f.schemas[segments[0]] != nil:
+		f.schema(w, r, segments)
 	case r.Method == http.MethodGet && path == "metric-types":
 		f.listMetricTypes(w)
 	case r.Method == http.MethodPost && path == "metrics":
@@ -480,6 +485,7 @@ type fakeMetricType struct {
 	Key, Presentation   string
 	Defaults            map[string]interface{}
 	Required, PerStream []string
+	JudgesDay           bool // only such a type's row takes a gate
 }
 
 // fakeMetricTypes mirrors the API's catalog, in its order.
@@ -495,6 +501,11 @@ var fakeMetricTypes = []fakeMetricType{
 			"markers": []interface{}{}, "target": "", "window_days": 30, "warning_after": 1, "critical_after": 3,
 		},
 		Required: []string{}, PerStream: []string{"markers", "target"},
+	},
+	{
+		Key: "due", Presentation: "badge", JudgesDay: true,
+		Defaults: map[string]interface{}{},
+		Required: []string{"series"}, PerStream: []string{"series"},
 	},
 }
 
@@ -634,10 +645,32 @@ func (f *FakeAPI) deleteMetric(w http.ResponseWriter, id string) {
 
 func (f *FakeAPI) streamMetricJSON(s *fakeStream, m *fakeMetric) map[string]interface{} {
 	params := s.Metrics[m.ID]
-	return map[string]interface{}{
+	out := map[string]interface{}{
 		"metric": m.ID, "stream": s.ID, "params": nonNil(params),
 		"effective": layered(metricType(m.Type).Defaults, m.Params, params),
 	}
+	// Read back only where set, as the API does.
+	if gate, set := s.Gates[m.ID]; set {
+		out["gate"] = gate
+	}
+	return out
+}
+
+// setGate stores a row's gate as a write gave it, or refuses it: a nil gate
+// clears it, and only a type that judges a day takes one.
+func (s *fakeStream) setGate(m *fakeMetric, gate *bool) string {
+	if gate == nil {
+		delete(s.Gates, m.ID)
+		return ""
+	}
+	if !metricType(m.Type).JudgesDay {
+		return "gate is not available on a " + m.Type + " metric"
+	}
+	if s.Gates == nil {
+		s.Gates = map[string]bool{}
+	}
+	s.Gates[m.ID] = *gate
+	return ""
 }
 
 func (f *FakeAPI) createStreamMetric(w http.ResponseWriter, r *http.Request, streamID string) {
@@ -649,6 +682,7 @@ func (f *FakeAPI) createStreamMetric(w http.ResponseWriter, r *http.Request, str
 	var body struct {
 		MetricID string `json:"metric_id"`
 		Params   map[string]interface{}
+		Gate     *bool
 	}
 	if err := decodeBody(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "payload_refused", err.Error())
@@ -661,6 +695,10 @@ func (f *FakeAPI) createStreamMetric(w http.ResponseWriter, r *http.Request, str
 	}
 	if _, exists := s.Metrics[m.ID]; exists {
 		writeError(w, http.StatusConflict, "already_exists", "that metric is already set on this stream")
+		return
+	}
+	if refusal := s.setGate(m, body.Gate); refusal != "" {
+		writeError(w, http.StatusBadRequest, "payload_refused", refusal)
 		return
 	}
 	if s.Metrics == nil {
@@ -687,15 +725,23 @@ func (f *FakeAPI) streamMetric(w http.ResponseWriter, r *http.Request, streamID,
 	case http.MethodGet:
 		writeJSON(w, http.StatusOK, f.streamMetricJSON(s, m))
 	case http.MethodPut:
-		var body struct{ Params map[string]interface{} }
+		var body struct {
+			Params map[string]interface{}
+			Gate   *bool
+		}
 		if err := decodeBody(r, &body); err != nil {
 			writeError(w, http.StatusBadRequest, "payload_refused", err.Error())
+			return
+		}
+		if refusal := s.setGate(m, body.Gate); refusal != "" {
+			writeError(w, http.StatusBadRequest, "payload_refused", refusal)
 			return
 		}
 		s.Metrics[metricID] = nonNil(body.Params)
 		writeJSON(w, http.StatusOK, f.streamMetricJSON(s, m))
 	case http.MethodDelete:
 		delete(s.Metrics, metricID)
+		delete(s.Gates, metricID)
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", r.Method)
@@ -806,8 +852,26 @@ func (f *FakeAPI) DeclareSections(streamID string, sections []map[string]interfa
 	}
 }
 
-// checkPanel is the one panel rule a plan meets: dt is datagecko's to fill.
-func checkPanel(_ *fakeStream, panel map[string]interface{}) string {
+// checkPanel holds the panel rules a plan meets: at least one button, every
+// action the organization's own, and dt datagecko's to fill.
+func (f *FakeAPI) checkPanel(_ *fakeStream, panel map[string]interface{}) string {
+	buttons, _ := panel["actions"].([]interface{})
+	if len(buttons) == 0 {
+		return "actions: at least one is required"
+	}
+	ids := []interface{}{}
+	for _, b := range buttons {
+		button, _ := b.(map[string]interface{})
+		ids = append(ids, button["action_id"])
+	}
+	if prefill, has := panel["prefill_action_id"]; has && prefill != nil {
+		ids = append(ids, prefill)
+	}
+	for _, id := range ids {
+		if !f.hasAction(id) {
+			return "no such action"
+		}
+	}
 	parameters, _ := panel["parameters"].(map[string]interface{})
 	if _, has := parameters["dt"]; has {
 		return "panel parameters may not carry dt; datagecko fills it"
@@ -829,10 +893,22 @@ func (f *FakeAPI) DeclarePanels(streamID string, panels []map[string]interface{}
 
 type fakeAction struct {
 	ID, Name, Description, RequestRole string
-	ParametersSchema                   map[string]interface{}
+	ParameterSetID, ResultKind         string
+	ResultSchemaID                     *string
 	ExpiresAfter, ResultMaxBytes       int64
 	RunInFlight                        bool
 }
+
+func (f *FakeAPI) hasAction(id interface{}) bool {
+	for _, a := range f.actions {
+		if a.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+var fakeResultKinds = map[string]bool{"table": true, "message": true, "chart": true, "parameters": true}
 
 // The API's defaults for a field a body leaves out, and its one cap a plan meets.
 const (
@@ -844,8 +920,8 @@ const (
 func (a *fakeAction) json() map[string]interface{} {
 	return map[string]interface{}{
 		"id": a.ID, "name": a.Name, "description": a.Description,
-		"parameters_schema": nonNil(a.ParametersSchema), "expires_after": a.ExpiresAfter,
-		"result_max_bytes": a.ResultMaxBytes, "request_role": a.RequestRole,
+		"parameter_set_id": a.ParameterSetID, "result_kind": a.ResultKind, "result_schema_id": a.ResultSchemaID,
+		"expires_after": a.ExpiresAfter, "result_max_bytes": a.ResultMaxBytes, "request_role": a.RequestRole,
 	}
 }
 
@@ -870,12 +946,14 @@ func (f *FakeAPI) listActions(w http.ResponseWriter) {
 // name in the path): every field left out takes its default either way.
 func (f *FakeAPI) writeAction(w http.ResponseWriter, r *http.Request, name string, create bool) {
 	var body struct {
-		Name             string
-		Description      string
-		ParametersSchema map[string]interface{} `json:"parameters_schema"`
-		ExpiresAfter     *int64                 `json:"expires_after"`
-		ResultMaxBytes   *int64                 `json:"result_max_bytes"`
-		RequestRole      string                 `json:"request_role"`
+		Name           string
+		Description    string
+		ParameterSetID string  `json:"parameter_set_id"`
+		ResultKind     string  `json:"result_kind"`
+		ResultSchemaID *string `json:"result_schema_id"`
+		ExpiresAfter   *int64  `json:"expires_after"`
+		ResultMaxBytes *int64  `json:"result_max_bytes"`
+		RequestRole    string  `json:"request_role"`
 	}
 	if err := decodeBody(r, &body); err != nil {
 		writeError(w, http.StatusBadRequest, "payload_refused", err.Error())
@@ -892,8 +970,13 @@ func (f *FakeAPI) writeAction(w http.ResponseWriter, r *http.Request, name strin
 		writeError(w, http.StatusNotFound, "not_found", "no such action")
 		return
 	}
+	if refusal := f.checkActionSchemas(body.ParameterSetID, body.ResultKind, body.ResultSchemaID); refusal != "" {
+		writeError(w, http.StatusBadRequest, "payload_refused", refusal)
+		return
+	}
 	a := &fakeAction{
-		Name: name, Description: body.Description, ParametersSchema: body.ParametersSchema,
+		Name: name, Description: body.Description,
+		ParameterSetID: body.ParameterSetID, ResultKind: body.ResultKind, ResultSchemaID: body.ResultSchemaID,
 		ExpiresAfter: fakeExpiresAfterDefault, ResultMaxBytes: fakeResultMaxBytesDefault, RequestRole: "member",
 	}
 	if body.ExpiresAfter != nil {
@@ -1001,5 +1084,146 @@ func (f *FakeAPI) hook(w http.ResponseWriter, r *http.Request, prefix string) {
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", r.Method)
+	}
+}
+
+// checkActionSchemas holds the rules an action's schemas meet: a parameter
+// set of the organization, a known result kind, and a result schema where one
+// is named or the kind needs one.
+func (f *FakeAPI) checkActionSchemas(parameterSetID, resultKind string, resultSchemaID *string) string {
+	if parameterSetID == "" {
+		return "parameter_set_id is required"
+	}
+	if f.schemas["parameter-sets"][parameterSetID] == nil {
+		return "no such parameter set"
+	}
+	if !fakeResultKinds[resultKind] {
+		return "result_kind must be one of table, message, chart, parameters"
+	}
+	if resultSchemaID == nil {
+		if resultKind == "parameters" {
+			return "result_schema_id is required when result_kind is parameters"
+		}
+		return ""
+	}
+	if f.schemas["result-schemas"][*resultSchemaID] == nil {
+		return "no such result schema"
+	}
+	return ""
+}
+
+// fakeSchema is a parameter set or a result schema. Its JSON is held as the
+// bytes given: the API stores a schema's text, so property order survives.
+type fakeSchema struct {
+	ID, Name string
+	Schema   json.RawMessage
+}
+
+func (sc *fakeSchema) json() map[string]interface{} {
+	return map[string]interface{}{"id": sc.ID, "name": sc.Name, "schema": sc.Schema}
+}
+
+// schemaInUse is whether an action names the schema.
+func (f *FakeAPI) schemaInUse(id string) bool {
+	for _, a := range f.actions {
+		if a.ParameterSetID == id || (a.ResultSchemaID != nil && *a.ResultSchemaID == id) {
+			return true
+		}
+	}
+	return false
+}
+
+// schema serves one kind of named schema: POST on the collection, and GET,
+// PUT and DELETE of one by id.
+func (f *FakeAPI) schema(w http.ResponseWriter, r *http.Request, segments []string) {
+	held := f.schemas[segments[0]]
+	var body struct {
+		Name   string
+		Schema json.RawMessage
+	}
+	write := r.Method == http.MethodPost || r.Method == http.MethodPut
+	if write {
+		if err := decodeBody(r, &body); err != nil {
+			writeError(w, http.StatusBadRequest, "payload_refused", err.Error())
+			return
+		}
+		if len(body.Schema) == 0 || body.Schema[0] != '{' {
+			writeError(w, http.StatusBadRequest, "payload_refused", "schema must be a JSON object")
+			return
+		}
+	}
+	nameTaken := func(exceptID string) bool {
+		for _, sc := range held {
+			if sc.Name == body.Name && sc.ID != exceptID {
+				return true
+			}
+		}
+		return false
+	}
+	if len(segments) == 1 && r.Method == http.MethodPost {
+		if nameTaken("") {
+			writeError(w, http.StatusConflict, "conflict", "that name is taken")
+			return
+		}
+		sc := &fakeSchema{ID: f.newID("schema"), Name: body.Name, Schema: body.Schema}
+		held[sc.ID] = sc
+		writeJSON(w, http.StatusCreated, sc.json())
+		return
+	}
+	if len(segments) != 2 {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", r.Method)
+		return
+	}
+	sc, ok := held[segments[1]]
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", "no such schema")
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, sc.json())
+	case http.MethodPut:
+		if nameTaken(sc.ID) {
+			writeError(w, http.StatusConflict, "conflict", "that name is taken")
+			return
+		}
+		sc.Name, sc.Schema = body.Name, body.Schema
+		writeJSON(w, http.StatusOK, sc.json())
+	case http.MethodDelete:
+		if f.schemaInUse(sc.ID) {
+			writeError(w, http.StatusConflict, "conflict", "an action uses it; change or delete the action first")
+			return
+		}
+		delete(held, sc.ID)
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", r.Method)
+	}
+}
+
+// DeclareAction declares an action directly — outside Terraform — over a
+// parameter set that exists.
+func (f *FakeAPI) DeclareAction(name, parameterSetID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.actions[name] = &fakeAction{
+		ID: f.newID("action"), Name: name, ParameterSetID: parameterSetID, ResultKind: "table",
+		ExpiresAfter: fakeExpiresAfterDefault, ResultMaxBytes: fakeResultMaxBytesDefault, RequestRole: "member",
+	}
+}
+
+// DeleteAllActions removes every action — deleted outside Terraform.
+func (f *FakeAPI) DeleteAllActions() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.actions = map[string]*fakeAction{}
+}
+
+// DeleteAllSchemas removes every parameter set and result schema — deleted outside Terraform.
+func (f *FakeAPI) DeleteAllSchemas() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for kind := range f.schemas {
+		f.schemas[kind] = map[string]*fakeSchema{}
 	}
 }

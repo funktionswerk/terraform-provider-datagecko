@@ -282,7 +282,7 @@ func TestStreamMetricLifecycleAgainstTheFake(t *testing.T) {
 	series, _ := client.CreateSeries(ctx, stream.ID, "delivery", "", "", nil)
 	coverage, _ := client.CreateMetric(ctx, "coverage", "Coverage", nil)
 
-	row, err := client.CreateStreamMetric(ctx, stream.ID, coverage.ID, json.RawMessage(`{"target": "`+series.ID+`"}`))
+	row, err := client.CreateStreamMetric(ctx, stream.ID, coverage.ID, json.RawMessage(`{"target": "`+series.ID+`"}`), nil)
 	if err != nil {
 		t.Fatalf("CreateStreamMetric: %v", err)
 	}
@@ -291,12 +291,12 @@ func TestStreamMetricLifecycleAgainstTheFake(t *testing.T) {
 		t.Fatalf("expected defaults, instance, row layered, got %s", row.Effective)
 	}
 
-	_, err = client.CreateStreamMetric(ctx, stream.ID, coverage.ID, nil)
+	_, err = client.CreateStreamMetric(ctx, stream.ID, coverage.ID, nil, nil)
 	if apiErr, ok := err.(*APIError); !ok || !apiErr.IsAlreadyExists() {
 		t.Fatalf("expected a second create to conflict, got %v", err)
 	}
 
-	replaced, err := client.ReplaceStreamMetric(ctx, stream.ID, coverage.ID, json.RawMessage(`{}`))
+	replaced, err := client.ReplaceStreamMetric(ctx, stream.ID, coverage.ID, json.RawMessage(`{}`), nil)
 	if err != nil {
 		t.Fatalf("ReplaceStreamMetric: %v", err)
 	}
@@ -304,7 +304,7 @@ func TestStreamMetricLifecycleAgainstTheFake(t *testing.T) {
 		t.Fatalf("expected params replaced whole, got %s", replaced.Params)
 	}
 
-	_, err = client.ReplaceStreamMetric(ctx, stream.ID, "metric-unknown", json.RawMessage(`{}`))
+	_, err = client.ReplaceStreamMetric(ctx, stream.ID, "metric-unknown", json.RawMessage(`{}`), nil)
 	if apiErr, ok := err.(*APIError); !ok || !apiErr.IsNotFound() {
 		t.Fatalf("expected a replace of a missing row to be a 404, got %v", err)
 	}
@@ -382,21 +382,64 @@ func TestQueryPanelsRefuseDt(t *testing.T) {
 	ctx := context.Background()
 	stream, _ := client.CreateStream(ctx, "revenue", "", nil)
 
-	_, err := client.ReplaceQueryPanels(ctx, stream.ID, []QueryPanel{{Title: "Day", Action: "rows", Parameters: json.RawMessage(`{"dt": "x"}`)}})
+	set, _ := client.CreateSchema(ctx, ParameterSets, "day", json.RawMessage(`{"type":"object"}`))
+	action, _ := client.CreateAction(ctx, "rows", ActionInput{ParameterSetID: set.ID, ResultKind: "table"})
+	buttons := []PanelAction{{ActionID: action.ID, Label: "Run"}}
+
+	_, err := client.ReplaceQueryPanels(ctx, stream.ID, []QueryPanel{{Title: "Day", Actions: buttons, Parameters: json.RawMessage(`{"dt": "x"}`)}})
 	apiErr, ok := err.(*APIError)
 	if !ok || apiErr.StatusCode != http.StatusBadRequest || !strings.Contains(apiErr.Message, "dt") {
 		t.Fatalf("expected the server to refuse dt, got %v", err)
 	}
 
-	if _, err := client.ReplaceQueryPanels(ctx, stream.ID, []QueryPanel{{Title: "Top", Action: "rows", Parameters: json.RawMessage(`{"rows": 10}`)}}); err != nil {
+	if _, err := client.ReplaceQueryPanels(ctx, stream.ID, []QueryPanel{{Title: "Top", Actions: buttons, PrefillActionID: &action.ID, Parameters: json.RawMessage(`{"rows": 10}`)}}); err != nil {
 		t.Fatalf("ReplaceQueryPanels: %v", err)
 	}
 	panels, err := client.GetQueryPanels(ctx, stream.ID)
 	if err != nil {
 		t.Fatalf("GetQueryPanels: %v", err)
 	}
-	if len(panels) != 1 || string(panels[0].Parameters) != `{"rows":10}` {
+	if len(panels) != 1 || string(panels[0].Parameters) != `{"rows":10}` ||
+		len(panels[0].Actions) != 1 || panels[0].Actions[0] != buttons[0] || *panels[0].PrefillActionID != action.ID {
 		t.Fatalf("expected the panel back, got %+v", panels)
+	}
+}
+
+func TestSchemaLifecycleAgainstTheFake(t *testing.T) {
+	for _, kind := range []SchemaKind{ParameterSets, ResultSchemas} {
+		fake := testutil.NewFakeAPI()
+		client := NewClient(fake.Server.URL, "test", nil)
+		ctx := context.Background()
+
+		// Property order is the form's field order: the bytes come back as sent.
+		ordered := `{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"string"}}}`
+		created, err := client.CreateSchema(ctx, kind, "day", json.RawMessage(ordered))
+		if err != nil {
+			t.Fatalf("%s: CreateSchema: %v", kind, err)
+		}
+		read, err := client.GetSchema(ctx, kind, created.ID)
+		if err != nil || string(read.Schema) != ordered {
+			t.Fatalf("%s: expected the schema back byte for byte, got %s (%v)", kind, read.Schema, err)
+		}
+
+		_, err = client.CreateSchema(ctx, kind, "day", json.RawMessage(`{}`))
+		if apiErr, ok := err.(*APIError); !ok || !apiErr.IsConflict() {
+			t.Fatalf("%s: expected an existing name to conflict, got %v", kind, err)
+		}
+
+		replaced, err := client.ReplaceSchema(ctx, kind, created.ID, "one_day", json.RawMessage(`{"type":"object"}`))
+		if err != nil || replaced.ID != created.ID || replaced.Name != "one_day" {
+			t.Fatalf("%s: expected a replace in place, got %+v (%v)", kind, replaced, err)
+		}
+
+		if err := client.DeleteSchema(ctx, kind, created.ID); err != nil {
+			t.Fatalf("%s: DeleteSchema: %v", kind, err)
+		}
+		_, err = client.GetSchema(ctx, kind, created.ID)
+		if apiErr, ok := err.(*APIError); !ok || !apiErr.IsNotFound() {
+			t.Fatalf("%s: expected not found after delete, got %v", kind, err)
+		}
+		fake.Close()
 	}
 }
 
@@ -406,9 +449,24 @@ func TestActionLifecycleAgainstTheFake(t *testing.T) {
 	client := NewClient(fake.Server.URL, "test", nil)
 	ctx := context.Background()
 
-	created, err := client.CreateAction(ctx, "rows", ActionInput{ParametersSchema: json.RawMessage(`{"properties":{"dt":{"type":"string"}}}`)})
+	set, err := client.CreateSchema(ctx, ParameterSets, "day", json.RawMessage(`{"type":"object"}`))
+	if err != nil {
+		t.Fatalf("CreateSchema: %v", err)
+	}
+	result, _ := client.CreateSchema(ctx, ResultSchemas, "day", json.RawMessage(`{"type":"object"}`))
+	input := ActionInput{ParameterSetID: set.ID, ResultKind: "table", ResultSchemaID: &result.ID}
+
+	_, err = client.CreateAction(ctx, "unset", ActionInput{ResultKind: "table"})
+	if apiErr, ok := err.(*APIError); !ok || !strings.Contains(apiErr.Message, "parameter_set_id is required") {
+		t.Fatalf("expected an action without a parameter set refused, got %v", err)
+	}
+
+	created, err := client.CreateAction(ctx, "rows", input)
 	if err != nil {
 		t.Fatalf("CreateAction: %v", err)
+	}
+	if created.ParameterSetID != set.ID || created.ResultKind != "table" || *created.ResultSchemaID != result.ID {
+		t.Fatalf("expected the schemas and the kind back, got %+v", created)
 	}
 	if created.ExpiresAfter != 10 || created.RequestRole != "member" || created.ResultMaxBytes != 1048576 {
 		t.Fatalf("expected the server's defaults, got %+v", created)
@@ -420,12 +478,12 @@ func TestActionLifecycleAgainstTheFake(t *testing.T) {
 	}
 
 	minutes := int64(120)
-	replaced, err := client.ReplaceAction(ctx, "rows", ActionInput{ExpiresAfter: &minutes})
+	replaced, err := client.ReplaceAction(ctx, "rows", ActionInput{ParameterSetID: set.ID, ResultKind: "message", ExpiresAfter: &minutes})
 	if err != nil {
 		t.Fatalf("ReplaceAction: %v", err)
 	}
-	if replaced.ExpiresAfter != 120 || string(replaced.ParametersSchema) != `{}` {
-		t.Fatalf("expected a whole replace (omitted schema reset), got %+v", replaced)
+	if replaced.ExpiresAfter != 120 || replaced.ResultKind != "message" || replaced.ResultSchemaID != nil {
+		t.Fatalf("expected a whole replace (omitted result schema cleared), got %+v", replaced)
 	}
 
 	_, err = client.ReplaceAction(ctx, "nope", ActionInput{})
@@ -434,7 +492,7 @@ func TestActionLifecycleAgainstTheFake(t *testing.T) {
 	}
 
 	hours := int64(7200)
-	_, err = client.CreateAction(ctx, "slow", ActionInput{ExpiresAfter: &hours})
+	_, err = client.CreateAction(ctx, "slow", ActionInput{ParameterSetID: set.ID, ResultKind: "table", ExpiresAfter: &hours})
 	apiErr, ok := err.(*APIError)
 	if !ok || apiErr.StatusCode != http.StatusBadRequest || !strings.Contains(apiErr.Message, "3600") {
 		t.Fatalf("expected the cap refused by name, got %v", err)

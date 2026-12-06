@@ -10,6 +10,25 @@ import (
 	"github.com/funktionswerk/terraform-provider-datagecko/internal/provider/testutil"
 )
 
+// actionBase is the parameter set every action in these tests names.
+const actionBase = `
+resource "datagecko_parameter_set" "day" {
+  name   = "day"
+  schema = jsonencode({ type = "object", properties = { limit = { type = "integer" } } })
+}
+`
+
+// rowsAction is the smallest action: a name, its parameter set and its result kind.
+func rowsAction(label, name string) string {
+	return `
+resource "datagecko_action" "` + label + `" {
+  name             = "` + name + `"
+  parameter_set_id = datagecko_parameter_set.day.id
+  result_kind      = "table"
+}
+`
+}
+
 func TestAccActionResource_createUpdateImport(t *testing.T) {
 	fake := testutil.NewFakeAPI()
 	defer fake.Close()
@@ -18,11 +37,12 @@ func TestAccActionResource_createUpdateImport(t *testing.T) {
 		ProtoV6ProviderFactories: protoV6Factories(),
 		Steps: []resource.TestStep{
 			{
-				Config: providerBlock(fake.Server.URL) + `
+				Config: providerBlock(fake.Server.URL) + actionBase + `
 resource "datagecko_action" "rows" {
   name              = "rows"
   description       = "Top rows of the day"
-  parameters_schema = jsonencode({ properties = { dt = { type = "string" }, limit = { type = "integer" } } })
+  parameter_set_id  = datagecko_parameter_set.day.id
+  result_kind       = "table"
   expires_after     = 120
 }
 `,
@@ -36,11 +56,12 @@ resource "datagecko_action" "rows" {
 			{
 				// Dropping expires_after keeps the stored value (Optional + Computed);
 				// the replace still sends it, from the plan.
-				Config: providerBlock(fake.Server.URL) + `
+				Config: providerBlock(fake.Server.URL) + actionBase + `
 resource "datagecko_action" "rows" {
   name              = "rows"
   description       = "Top rows"
-  parameters_schema = jsonencode({ properties = { dt = { type = "string" }, limit = { type = "integer" } } })
+  parameter_set_id  = datagecko_parameter_set.day.id
+  result_kind       = "message"
 }
 `,
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
@@ -48,6 +69,7 @@ resource "datagecko_action" "rows" {
 				}},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr(name, "description", "Top rows"),
+					resource.TestCheckResourceAttr(name, "result_kind", "message"),
 					resource.TestCheckResourceAttr(name, "expires_after", "120"),
 				),
 			},
@@ -69,16 +91,13 @@ func TestAccActionResource_serverDefaultsReadBackWithoutADiff(t *testing.T) {
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6Factories(),
 		Steps: []resource.TestStep{{
-			Config: providerBlock(fake.Server.URL) + `
-resource "datagecko_action" "rows" {
-  name = "rows"
-}
-`,
+			Config: providerBlock(fake.Server.URL) + actionBase + rowsAction("rows", "rows"),
 			Check: resource.ComposeAggregateTestCheckFunc(
 				resource.TestCheckResourceAttr(name, "expires_after", "10"),
 				resource.TestCheckResourceAttr(name, "result_max_bytes", "1048576"),
 				resource.TestCheckResourceAttr(name, "request_role", "member"),
-				resource.TestCheckResourceAttr(name, "parameters_schema", "{}"),
+				resource.TestCheckResourceAttrPair(name, "parameter_set_id", "datagecko_parameter_set.day", "id"),
+				resource.TestCheckNoResourceAttr(name, "result_schema_id"),
 				resource.TestCheckResourceAttr(name, "description", ""),
 			),
 		}},
@@ -91,13 +110,9 @@ func TestAccActionResource_renameReplaces(t *testing.T) {
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6Factories(),
 		Steps: []resource.TestStep{
-			{Config: providerBlock(fake.Server.URL) + `
-resource "datagecko_action" "rows" { name = "rows" }
-`},
+			{Config: providerBlock(fake.Server.URL) + actionBase + rowsAction("rows", "rows")},
 			{
-				Config: providerBlock(fake.Server.URL) + `
-resource "datagecko_action" "rows" { name = "top_rows" }
-`,
+				Config: providerBlock(fake.Server.URL) + actionBase + rowsAction("rows", "top_rows"),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
 					plancheck.ExpectResourceAction("datagecko_action.rows", plancheck.ResourceActionReplace),
 				}},
@@ -113,10 +128,12 @@ func TestAccActionResource_overCapIsTheServersError(t *testing.T) {
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6Factories(),
 		Steps: []resource.TestStep{{
-			Config: providerBlock(fake.Server.URL) + `
+			Config: providerBlock(fake.Server.URL) + actionBase + `
 resource "datagecko_action" "slow" {
-  name          = "slow"
-  expires_after = 7200
+  name             = "slow"
+  parameter_set_id = datagecko_parameter_set.day.id
+  result_kind      = "table"
+  expires_after    = 7200
 }
 `,
 			ExpectError: regexp.MustCompile("3600"),
@@ -130,10 +147,7 @@ func TestAccActionResource_existingNameIsRefusedOnCreate(t *testing.T) {
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6Factories(),
 		Steps: []resource.TestStep{{
-			Config: providerBlock(fake.Server.URL) + `
-resource "datagecko_action" "a" { name = "rows" }
-resource "datagecko_action" "b" { name = "rows" }
-`,
+			Config:      providerBlock(fake.Server.URL) + actionBase + rowsAction("a", "rows") + rowsAction("b", "rows"),
 			ExpectError: regexp.MustCompile(`declared outside\s+Terraform;\s+import`),
 		}},
 	})
@@ -142,9 +156,7 @@ resource "datagecko_action" "b" { name = "rows" }
 func TestAccActionResource_deleteWhileARunIsInFlightSurfacesTheConflict(t *testing.T) {
 	fake := testutil.NewFakeAPI()
 	defer fake.Close()
-	declared := providerBlock(fake.Server.URL) + `
-resource "datagecko_action" "rows" { name = "rows" }
-`
+	declared := providerBlock(fake.Server.URL) + actionBase + rowsAction("rows", "rows")
 	resource.UnitTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: protoV6Factories(),
 		Steps: []resource.TestStep{
@@ -158,6 +170,46 @@ resource "datagecko_action" "rows" { name = "rows" }
 				// The run finishes; the delete then goes through.
 				PreConfig: func() { fake.ClearRunsInFlight() },
 				Config:    providerBlock(fake.Server.URL),
+			},
+		},
+	})
+}
+
+func TestAccActionResource_aParametersResultNeedsAResultSchema(t *testing.T) {
+	fake := testutil.NewFakeAPI()
+	defer fake.Close()
+	const name = "datagecko_action.prefill"
+	prefill := func(resultSchema string) string {
+		return providerBlock(fake.Server.URL) + actionBase + `
+resource "datagecko_result_schema" "day" {
+  name   = "day"
+  schema = jsonencode({ type = "object", properties = { limit = { type = "integer" } } })
+}
+
+resource "datagecko_action" "prefill" {
+  name             = "prefill"
+  parameter_set_id = datagecko_parameter_set.day.id
+  result_kind      = "parameters"` + resultSchema + `
+}
+`
+	}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6Factories(),
+		Steps: []resource.TestStep{
+			{
+				Config:      prefill(""),
+				ExpectError: regexp.MustCompile(`result_schema_id is required`),
+			},
+			{
+				Config: prefill("\n  result_schema_id = datagecko_result_schema.day.id"),
+				Check:  resource.TestCheckResourceAttrPair(name, "result_schema_id", "datagecko_result_schema.day", "id"),
+			},
+			{
+				ResourceName:                         name,
+				ImportState:                          true,
+				ImportStateVerify:                    true,
+				ImportStateId:                        "prefill",
+				ImportStateVerifyIdentifierAttribute: "name",
 			},
 		},
 	})

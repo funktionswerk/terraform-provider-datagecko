@@ -347,6 +347,8 @@ type StreamMetric struct {
 	Stream    string          `json:"stream"`
 	Params    json.RawMessage `json:"params"`
 	Effective json.RawMessage `json:"effective"`
+	// Gate is absent from the API's answer when it was never set.
+	Gate *bool `json:"gate"`
 }
 
 func streamMetricPath(streamID, metricID string) string {
@@ -354,12 +356,13 @@ func streamMetricPath(streamID, metricID string) string {
 }
 
 // CreateStreamMetric connects a metric to a stream; a row already there is a 409.
-func (c *Client) CreateStreamMetric(ctx context.Context, streamID, metricID string, params json.RawMessage) (*StreamMetric, error) {
+func (c *Client) CreateStreamMetric(ctx context.Context, streamID, metricID string, params json.RawMessage, gate *bool) (*StreamMetric, error) {
 	var row StreamMetric
 	body := struct {
 		MetricID string          `json:"metric_id"`
 		Params   json.RawMessage `json:"params,omitempty"`
-	}{metricID, params}
+		Gate     *bool           `json:"gate,omitempty"`
+	}{metricID, params, gate}
 	if err := c.do(ctx, http.MethodPost, "/streams/"+streamID+"/metrics", body, &row); err != nil {
 		return nil, err
 	}
@@ -374,15 +377,17 @@ func (c *Client) GetStreamMetric(ctx context.Context, streamID, metricID string)
 	return &row, nil
 }
 
-// ReplaceStreamMetric replaces a row's params whole; a missing row is a 404, never created.
-func (c *Client) ReplaceStreamMetric(ctx context.Context, streamID, metricID string, params json.RawMessage) (*StreamMetric, error) {
+// ReplaceStreamMetric replaces a row whole, its gate included: a nil gate
+// clears it. A missing row is a 404, never created.
+func (c *Client) ReplaceStreamMetric(ctx context.Context, streamID, metricID string, params json.RawMessage, gate *bool) (*StreamMetric, error) {
 	var row StreamMetric
 	if params == nil {
 		params = json.RawMessage(`{}`)
 	}
 	body := struct {
 		Params json.RawMessage `json:"params"`
-	}{params}
+		Gate   *bool           `json:"gate,omitempty"`
+	}{params, gate}
 	if err := c.do(ctx, http.MethodPut, streamMetricPath(streamID, metricID), body, &row); err != nil {
 		return nil, err
 	}
@@ -488,10 +493,17 @@ func (c *Client) ReplaceSections(ctx context.Context, streamID string, sections 
 	return out.Sections, nil
 }
 
+// PanelAction is one button of a panel: a declared action and its label.
+type PanelAction struct {
+	ActionID string `json:"action_id"`
+	Label    string `json:"label"`
+}
+
 type QueryPanel struct {
-	Title      string          `json:"title"`
-	Action     string          `json:"action"`
-	Parameters json.RawMessage `json:"parameters,omitempty"`
+	Title           string          `json:"title"`
+	Actions         []PanelAction   `json:"actions"`
+	PrefillActionID *string         `json:"prefill_action_id,omitempty"`
+	Parameters      json.RawMessage `json:"parameters,omitempty"`
 }
 
 type panelsBody struct {
@@ -506,8 +518,8 @@ func (c *Client) GetQueryPanels(ctx context.Context, streamID string) ([]QueryPa
 	return out.Panels, nil
 }
 
-// ReplaceQueryPanels replaces the stream's panels whole. Each panel names an
-// action; the API does not check that it exists, and neither does this.
+// ReplaceQueryPanels replaces the stream's panels whole. A panel names its
+// actions by id; the API refuses one that is not the organization's.
 func (c *Client) ReplaceQueryPanels(ctx context.Context, streamID string, panels []QueryPanel) ([]QueryPanel, error) {
 	if panels == nil {
 		panels = []QueryPanel{}
@@ -519,24 +531,82 @@ func (c *Client) ReplaceQueryPanels(ctx context.Context, streamID string, panels
 	return out.Panels, nil
 }
 
-type Action struct {
-	ID               string          `json:"id"`
-	Name             string          `json:"name"`
-	Description      string          `json:"description"`
-	ParametersSchema json.RawMessage `json:"parameters_schema"`
-	ExpiresAfter     int64           `json:"expires_after"`
-	ResultMaxBytes   int64           `json:"result_max_bytes"`
-	RequestRole      string          `json:"request_role"`
+// SchemaKind is one of the two kinds of named JSON Schema an action names:
+// the same resource under two paths.
+type SchemaKind string
+
+const (
+	ParameterSets SchemaKind = "parameter-sets"
+	ResultSchemas SchemaKind = "result-schemas"
+)
+
+// NamedSchema is a parameter set or a result schema.
+type NamedSchema struct {
+	ID     string          `json:"id"`
+	Name   string          `json:"name"`
+	Schema json.RawMessage `json:"schema"`
 }
 
-// ActionInput is an action's body. A nil field is not sent, and the API then
-// stores its default — on a replace too, since a replace is whole.
+// schemaBody carries the schema as raw bytes: the API stores it exactly as given.
+type schemaBody struct {
+	Name   string          `json:"name"`
+	Schema json.RawMessage `json:"schema"`
+}
+
+// CreateSchema declares a new named schema; an existing name is a 409, never adopted.
+func (c *Client) CreateSchema(ctx context.Context, kind SchemaKind, name string, schema json.RawMessage) (*NamedSchema, error) {
+	var out NamedSchema
+	if err := c.do(ctx, http.MethodPost, "/"+string(kind), schemaBody{name, schema}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) GetSchema(ctx context.Context, kind SchemaKind, id string) (*NamedSchema, error) {
+	var out NamedSchema
+	if err := c.do(ctx, http.MethodGet, "/"+string(kind)+"/"+id, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ReplaceSchema replaces a named schema whole, its name included; its id is kept.
+func (c *Client) ReplaceSchema(ctx context.Context, kind SchemaKind, id, name string, schema json.RawMessage) (*NamedSchema, error) {
+	var out NamedSchema
+	if err := c.do(ctx, http.MethodPut, "/"+string(kind)+"/"+id, schemaBody{name, schema}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// DeleteSchema is a 409 while an action uses the schema.
+func (c *Client) DeleteSchema(ctx context.Context, kind SchemaKind, id string) error {
+	return c.do(ctx, http.MethodDelete, "/"+string(kind)+"/"+id, nil, nil)
+}
+
+type Action struct {
+	ID             string  `json:"id"`
+	Name           string  `json:"name"`
+	Description    string  `json:"description"`
+	ParameterSetID string  `json:"parameter_set_id"`
+	ResultKind     string  `json:"result_kind"`
+	ResultSchemaID *string `json:"result_schema_id"`
+	ExpiresAfter   int64   `json:"expires_after"`
+	ResultMaxBytes int64   `json:"result_max_bytes"`
+	RequestRole    string  `json:"request_role"`
+}
+
+// ActionInput is an action's body. The parameter set and the result kind are
+// always sent. A nil field is not sent, and the API then stores its default —
+// on a replace too, since a replace is whole.
 type ActionInput struct {
-	Description      *string         `json:"description,omitempty"`
-	ParametersSchema json.RawMessage `json:"parameters_schema,omitempty"`
-	ExpiresAfter     *int64          `json:"expires_after,omitempty"`
-	ResultMaxBytes   *int64          `json:"result_max_bytes,omitempty"`
-	RequestRole      *string         `json:"request_role,omitempty"`
+	Description    *string `json:"description,omitempty"`
+	ParameterSetID string  `json:"parameter_set_id"`
+	ResultKind     string  `json:"result_kind"`
+	ResultSchemaID *string `json:"result_schema_id,omitempty"`
+	ExpiresAfter   *int64  `json:"expires_after,omitempty"`
+	ResultMaxBytes *int64  `json:"result_max_bytes,omitempty"`
+	RequestRole    *string `json:"request_role,omitempty"`
 }
 
 func (c *Client) ListActions(ctx context.Context) ([]Action, error) {

@@ -3,26 +3,30 @@
 page_title: "datagecko_action Resource - datagecko"
 subcategory: ""
 description: |-
-  A declared query action: what a runner answers and a query panel calls. Bounds are the API's, refused by name, never adjusted.
+  A declared query action: what a runner answers and a query panel's button calls. Bounds are the API's, refused by name, never adjusted.
 ---
 
 # datagecko_action (Resource)
 
-A declared query action: what a runner answers and a query panel calls. Bounds are the API's, refused by name, never adjusted.
+A declared query action: what a runner answers and a query panel's button calls. Bounds are the API's, refused by name, never adjusted.
 
 ## Example Usage
 
 ```terraform
 resource "datagecko_action" "rows" {
-  name        = "rows"
-  description = "Top rows of the day"
-  parameters_schema = jsonencode({
-    properties = {
-      dt    = { type = "string" }
-      limit = { type = "integer" }
-    }
-  })
-  expires_after = 120 # seconds a run may wait for a runner; at most 3600
+  name             = "rows"
+  description      = "Top rows of the day"
+  parameter_set_id = datagecko_parameter_set.top_rows.id
+  result_kind      = "table" # table, message, chart or parameters
+  expires_after    = 120     # seconds a run may wait for a runner; at most 3600
+}
+
+# Answers with parameters: run once when a panel opens, to fill its form.
+resource "datagecko_action" "rows_defaults" {
+  name             = "rows_defaults"
+  parameter_set_id = datagecko_parameter_set.top_rows.id
+  result_kind      = "parameters"
+  result_schema_id = datagecko_result_schema.top_rows_defaults.id
 }
 ```
 
@@ -32,14 +36,16 @@ resource "datagecko_action" "rows" {
 ### Required
 
 - `name` (String) The action's key and import identifier. A rename is a new action; the old one is deleted, which is refused while it has a run in flight.
+- `parameter_set_id` (String) The parameter set a run's parameters must satisfy.
+- `result_kind` (String) What a run answers with: table, message, chart or parameters.
 
 ### Optional
 
 - `description` (String) At most 500 characters.
 - `expires_after` (Number) Seconds a run may wait for a runner; at most 3600. The API's default when never set.
-- `parameters_schema` (String) A JSON Schema (draft 2020-12) for a run's parameters, stored exactly as given and closed when a run is checked; references may only point inside it. A JSON object; write it with jsonencode().
 - `request_role` (String) The least membership role that may request a run from the SPA. The API's default when never set.
 - `result_max_bytes` (Number) The largest result a runner may report; at most 4 MiB. The API's default when never set.
+- `result_schema_id` (String) A result schema the result must satisfy beside its kind's own shape; required when result_kind is parameters.
 
 ### Read-Only
 
