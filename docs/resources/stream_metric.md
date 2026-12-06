@@ -3,12 +3,12 @@
 page_title: "datagecko_stream_metric Resource - datagecko"
 subcategory: ""
 description: |-
-  A metric's row on one stream: connects the metric to the stream and carries its per-stream params (coverage's markers and target, as series ids).
+  A metric's row on one stream: connects the metric to the stream and carries its per-stream params (series ids, such as coverage's markers and target) and, on a type that judges a day, whether it gates delivery.
 ---
 
 # datagecko_stream_metric (Resource)
 
-A metric's row on one stream: connects the metric to the stream and carries its per-stream params (coverage's markers and target, as series ids).
+A metric's row on one stream: connects the metric to the stream and carries its per-stream params (series ids, such as coverage's markers and target) and, on a type that judges a day, whether it gates delivery.
 
 ## Example Usage
 
@@ -20,6 +20,15 @@ resource "datagecko_stream_metric" "revenue_coverage" {
     markers = [datagecko_series.deployed.id]
     target  = datagecko_series.delivery.id
   })
+}
+
+# A row of a type that judges a day can gate delivery: it then counts in the
+# stream's verdict (POST /api/v1/streams/{id}/verdicts).
+resource "datagecko_stream_metric" "revenue_due" {
+  stream_id = datagecko_stream.revenue.id
+  metric_id = datagecko_metric.due.id
+  params    = jsonencode({ series = datagecko_series.delivery.id })
+  gate      = true
 }
 ```
 
@@ -33,6 +42,7 @@ resource "datagecko_stream_metric" "revenue_coverage" {
 
 ### Optional
 
+- `gate` (Boolean) Whether this row counts in the stream's delivery verdict. Only on a metric type that judges a day (change, median_floor, due); never sent when unset.
 - `params` (String) The row's params, exactly as given; replaced whole on change. A JSON object; write it with jsonencode().
 
 ### Read-Only

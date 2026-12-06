@@ -34,6 +34,7 @@ type streamMetricModel struct {
 	MetricID  types.String         `tfsdk:"metric_id"`
 	Params    jsontypes.Normalized `tfsdk:"params"`
 	Effective jsontypes.Normalized `tfsdk:"effective"`
+	Gate      types.Bool           `tfsdk:"gate"`
 }
 
 func (r *StreamMetricResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -43,7 +44,7 @@ func (r *StreamMetricResource) Metadata(ctx context.Context, req resource.Metada
 func (r *StreamMetricResource) Schema(ctx context.Context, req resource.SchemaRequest, resp *resource.SchemaResponse) {
 	replace := []planmodifier.String{stringplanmodifier.RequiresReplace()}
 	resp.Schema = schema.Schema{
-		Description: "A metric's row on one stream: connects the metric to the stream and carries its per-stream params (coverage's markers and target, as series ids).",
+		Description: "A metric's row on one stream: connects the metric to the stream and carries its per-stream params (series ids, such as coverage's markers and target) and, on a type that judges a day, whether it gates delivery.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:      true,
@@ -54,6 +55,10 @@ func (r *StreamMetricResource) Schema(ctx context.Context, req resource.SchemaRe
 			"metric_id": schema.StringAttribute{Required: true, PlanModifiers: replace},
 			"params":    jsonAttribute("The row's params, exactly as given; replaced whole on change."),
 			"effective": computedJSONAttribute("The type's defaults, then the metric's params, then this row's."),
+			"gate": schema.BoolAttribute{
+				Optional:    true,
+				Description: "Whether this row counts in the stream's delivery verdict. Only on a metric type that judges a day (change, median_floor, due); never sent when unset.",
+			},
 		},
 	}
 }
@@ -66,7 +71,7 @@ func (r *StreamMetricResource) Create(ctx context.Context, req resource.CreateRe
 	}
 	streamID, metricID := plan.StreamID.ValueString(), plan.MetricID.ValueString()
 
-	row, err := r.client.CreateStreamMetric(ctx, streamID, metricID, rawJSON(plan.Params))
+	row, err := r.client.CreateStreamMetric(ctx, streamID, metricID, rawJSON(plan.Params), plan.Gate.ValueBoolPointer())
 	if isConflict(err) {
 		refuseExisting(&resp.Diagnostics, "Stream metric already exists", fmt.Sprintf(
 			"Metric %s is already set on stream %s; the import id is %s/%s", metricID, streamID, streamID, metricID))
@@ -109,7 +114,7 @@ func (r *StreamMetricResource) Update(ctx context.Context, req resource.UpdateRe
 		return
 	}
 
-	row, err := r.client.ReplaceStreamMetric(ctx, plan.StreamID.ValueString(), plan.MetricID.ValueString(), rawJSON(plan.Params))
+	row, err := r.client.ReplaceStreamMetric(ctx, plan.StreamID.ValueString(), plan.MetricID.ValueString(), rawJSON(plan.Params), plan.Gate.ValueBoolPointer())
 	if isNotFound(err) {
 		resp.Diagnostics.AddError("Stream metric is gone", "The row was removed outside Terraform; the next plan will create it again.")
 		return
@@ -158,5 +163,6 @@ func toStreamMetricModel(row *StreamMetric) streamMetricModel {
 		MetricID:  types.StringValue(row.Metric),
 		Params:    normalized(row.Params),
 		Effective: normalized(row.Effective),
+		Gate:      types.BoolPointerValue(row.Gate),
 	}
 }

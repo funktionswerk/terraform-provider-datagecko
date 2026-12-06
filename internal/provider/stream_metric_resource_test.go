@@ -129,3 +129,79 @@ resource "datagecko_stream_metric" "m" {
 		},
 	})
 }
+
+const gateBase = `
+resource "datagecko_stream" "revenue" { name = "revenue" }
+
+resource "datagecko_series" "delivery" {
+  stream_id = datagecko_stream.revenue.id
+  name      = "delivery"
+}
+
+resource "datagecko_metric" "due" {
+  type = "due"
+  name = "Delivered when due"
+}
+`
+
+func TestAccStreamMetricResource_gateIsSetChangedAndCleared(t *testing.T) {
+	fake := testutil.NewFakeAPI()
+	defer fake.Close()
+	const name = "datagecko_stream_metric.revenue_due"
+	row := func(gate string) string {
+		return providerBlock(fake.Server.URL) + gateBase + `
+resource "datagecko_stream_metric" "revenue_due" {
+  stream_id = datagecko_stream.revenue.id
+  metric_id = datagecko_metric.due.id
+  params    = jsonencode({ series = datagecko_series.delivery.id })` + gate + `
+}
+`
+	}
+	updates := resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{
+		plancheck.ExpectResourceAction(name, plancheck.ResourceActionUpdate),
+	}}
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6Factories(),
+		Steps: []resource.TestStep{
+			{
+				Config: row("\n  gate      = true"),
+				Check:  resource.TestCheckResourceAttr(name, "gate", "true"),
+			},
+			{
+				ResourceName:      name,
+				ImportState:       true,
+				ImportStateVerify: true,
+			},
+			{
+				// false is a value of its own, kept and read back.
+				Config:           row("\n  gate      = false"),
+				ConfigPlanChecks: updates,
+				Check:            resource.TestCheckResourceAttr(name, "gate", "false"),
+			},
+			{
+				// Removing it clears it: the replace is whole.
+				Config:           row(""),
+				ConfigPlanChecks: updates,
+				Check:            resource.TestCheckNoResourceAttr(name, "gate"),
+			},
+		},
+	})
+}
+
+func TestAccStreamMetricResource_gateOnATypeThatJudgesNoDayIsTheServersError(t *testing.T) {
+	fake := testutil.NewFakeAPI()
+	defer fake.Close()
+	resource.UnitTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: protoV6Factories(),
+		Steps: []resource.TestStep{{
+			Config: providerBlock(fake.Server.URL) + streamMetricBase + `
+resource "datagecko_stream_metric" "revenue_coverage" {
+  stream_id = datagecko_stream.revenue.id
+  metric_id = datagecko_metric.coverage.id
+  gate      = true
+}
+`,
+			ExpectError: regexp.MustCompile(`gate is not available`),
+		}},
+	})
+}

@@ -33,6 +33,7 @@ internal/provider/
   stream_charts_resource.go       # \
   stream_sections_resource.go     #  } replace-whole lists: one per stream, Create refuses a non-empty list
   stream_query_panels_resource.go # /
+  schema_resource.go              # parameter sets and result schemas: one resource under two names
   action_resource.go
   runner_hook_resource.go
   helpers_test.go                 # providerBlock and import-id helpers for the acceptance tests

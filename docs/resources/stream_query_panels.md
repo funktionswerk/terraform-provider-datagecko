@@ -3,12 +3,12 @@
 page_title: "datagecko_stream_query_panels Resource - datagecko"
 subcategory: ""
 description: |-
-  A stream's query panels, in order, replaced whole. A panel is a pointer to an action by name with fixed parameters, never a pre-authorization. Declare one per stream: two on one stream overwrite each other on every apply.
+  A stream's query panels, in order, replaced whole. A panel is a set of buttons, each a declared action, with fixed parameters; it is a pointer, never a pre-authorization. Declare one per stream: two on one stream overwrite each other on every apply.
 ---
 
 # datagecko_stream_query_panels (Resource)
 
-A stream's query panels, in order, replaced whole. A panel is a pointer to an action by name with fixed parameters, never a pre-authorization. Declare one per stream: two on one stream overwrite each other on every apply.
+A stream's query panels, in order, replaced whole. A panel is a set of buttons, each a declared action, with fixed parameters; it is a pointer, never a pre-authorization. Declare one per stream: two on one stream overwrite each other on every apply.
 
 ## Example Usage
 
@@ -18,9 +18,13 @@ resource "datagecko_stream_query_panels" "revenue" {
   stream_id = datagecko_stream.revenue.id
 
   panel {
-    title      = "Top rows"
-    action     = datagecko_action.rows.name
-    parameters = jsonencode({ limit = 10 }) # `dt` is datagecko's to fill
+    title = "Top rows"
+    # The buttons, in order. Their actions share one parameter set: the panel's form.
+    actions = [
+      { action_id = datagecko_action.rows.id, label = "Show rows" },
+    ]
+    prefill_action_id = datagecko_action.rows_defaults.id
+    parameters        = jsonencode({ limit = 10 }) # fixed; `dt` is datagecko's to fill
   }
 }
 ```
@@ -45,12 +49,21 @@ resource "datagecko_stream_query_panels" "revenue" {
 
 Required:
 
-- `action` (String) A declared action's name. Its existence is not checked.
+- `actions` (Attributes List) The panel's buttons, in order; at least one. Their actions share one parameter set. (see [below for nested schema](#nestedatt--panel--actions))
 - `title` (String)
 
 Optional:
 
 - `parameters` (String) Fixed parameters, at most 8 KB; never dt, which datagecko fills. A JSON object; write it with jsonencode().
+- `prefill_action_id` (String) The id of an action run once when the panel is opened, to fill its form.
+
+<a id="nestedatt--panel--actions"></a>
+### Nested Schema for `panel.actions`
+
+Required:
+
+- `action_id` (String) A declared action's id.
+- `label` (String) The button text, unique within the panel.
 
 ## Import
 
