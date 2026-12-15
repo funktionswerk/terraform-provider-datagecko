@@ -39,4 +39,4 @@ variable "datagecko_admin_key" {
 ### Optional
 
 - `admin_key` (String, Sensitive) The organization's admin key. Falls back to the DATAGECKO_ADMIN_KEY environment variable.
-- `endpoint` (String) Base URL of the datagecko API. Defaults to https://datagecko.ai/api/v1/.
+- `endpoint` (String) Base URL of the datagecko API. Defaults to https://app.datagecko.ai/api/v1/.

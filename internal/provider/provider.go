@@ -11,7 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-const defaultEndpoint = "https://datagecko.ai/api/v1/"
+const defaultEndpoint = "https://app.datagecko.ai/api/v1/"
 
 var (
 	_ provider.Provider = &DatageckoProvider{}
@@ -43,7 +43,7 @@ func (p *DatageckoProvider) Schema(ctx context.Context, req provider.SchemaReque
 		Attributes: map[string]schema.Attribute{
 			"endpoint": schema.StringAttribute{
 				Optional:    true,
-				Description: "Base URL of the datagecko API. Defaults to https://datagecko.ai/api/v1/.",
+				Description: "Base URL of the datagecko API. Defaults to https://app.datagecko.ai/api/v1/.",
 			},
 			"admin_key": schema.StringAttribute{
 				Optional:    true,
