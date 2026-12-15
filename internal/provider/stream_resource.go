@@ -20,7 +20,7 @@ import (
 )
 
 var (
-	streamNamePattern                                  = regexp.MustCompile(`^[a-z][a-z0-9_.]{0,127}$`)
+	streamNamePattern                                  = regexp.MustCompile(`^[a-z][a-z0-9_.-]{0,127}$`)
 	_                 resource.Resource                = &StreamResource{}
 	_                 resource.ResourceWithConfigure   = &StreamResource{}
 	_                 resource.ResourceWithImportState = &StreamResource{}
@@ -57,9 +57,9 @@ func (r *StreamResource) Schema(ctx context.Context, req resource.SchemaRequest,
 			},
 			"name": schema.StringAttribute{
 				Required:    true,
-				Description: "Unique within the organization, together with its tags. Must match ^[a-z][a-z0-9_.]{0,127}$.",
+				Description: "Unique within the organization, together with its tags. Must match ^[a-z][a-z0-9_.-]{0,127}$.",
 				Validators: []validator.String{
-					stringvalidator.RegexMatches(streamNamePattern, "must match ^[a-z][a-z0-9_.]{0,127}$"),
+					stringvalidator.RegexMatches(streamNamePattern, "must match ^[a-z][a-z0-9_.-]{0,127}$"),
 				},
 			},
 			"description": schema.StringAttribute{

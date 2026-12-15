@@ -43,7 +43,7 @@ resource "datagecko_stream" "acme_offline" {
 
 ### Required
 
-- `name` (String) Unique within the organization, together with its tags. Must match ^[a-z][a-z0-9_.]{0,127}$.
+- `name` (String) Unique within the organization, together with its tags. Must match ^[a-z][a-z0-9_.-]{0,127}$.
 
 ### Optional
 
